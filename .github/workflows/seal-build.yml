@@ -1,0 +1,121 @@
+name: seal-build
+
+# Upstream builds and tests mssql-jdbc on Azure DevOps; its only GitHub workflow is
+# CodeQL. This workflow runs the README's build command (`mvn install -Pjre17`) with
+# the full JUnit suite against a local SQL Server 2019, then uploads the jre17 jar.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      MSSQL_SA_PASSWORD: "SealBuild_Passw0rd!"
+      mssql_jdbc_test_connection_properties: "jdbc:sqlserver://localhost:1433;user=sa;password=SealBuild_Passw0rd!;encrypt=false;trustServerCertificate=true;"
+    steps:
+      - uses: actions/checkout@v4
+
+      # The published jar's manifest records Build-Jdk 18.0.2.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '18'
+          cache: maven
+
+      # Started with `docker run` rather than a `services:` container: GitHub prints a
+      # service container's whole log at job teardown, after the test summary.
+      - name: Start SQL Server 2019
+        run: |
+          docker run -d --name mssql -e ACCEPT_EULA=Y -e "MSSQL_SA_PASSWORD=$MSSQL_SA_PASSWORD" \
+            -e MSSQL_PID=Developer -p 1433:1433 mcr.microsoft.com/mssql/server:2019-latest
+          for i in $(seq 1 90); do
+            if docker logs mssql 2>&1 | grep -q "SQL Server is now ready for client connections"; then
+              echo "SQL Server ready"; sleep 5; exit 0
+            fi
+            sleep 2
+          done
+          docker logs mssql | tail -n 50
+          exit 1
+
+      - name: Build and test (mvn install -Pjre17)
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B -e install -Pjre17 -Dtest='${{ inputs.test-filter }}' -DfailIfNoSpecifiedTests=false -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            mvn -B -e install -Pjre17
+          fi
+
+      # Microsoft's release pipeline adds 10 translated SQLServerResource bundles that are
+      # not in the public source tree (only the English SQLServerResource.java is). Copy
+      # them byte-for-byte from the published 11.2.2.jre17 jar (sha1-checked against
+      # Maven Central) into the built jar so its public API matches the release.
+      - name: Add localized SQLServerResource bundles from the published jar
+        run: |
+          set -euo pipefail
+          base=https://repo.maven.apache.org/maven2/com/microsoft/sqlserver/mssql-jdbc/11.2.2.jre17
+          mkdir -p /tmp/seal-public-jar /tmp/seal-l10n
+          curl -fsSL -o /tmp/seal-public-jar/public.jar "$base/mssql-jdbc-11.2.2.jre17.jar"
+          echo "$(curl -fsSL "$base/mssql-jdbc-11.2.2.jre17.jar.sha1" | cut -c1-40)  /tmp/seal-public-jar/public.jar" | sha1sum -c -
+          files=""
+          for loc in de es fr it ja ko pt_BR ru zh_CN zh_TW; do
+            files="$files com/microsoft/sqlserver/jdbc/SQLServerResource_${loc}.class"
+          done
+          cd /tmp/seal-l10n
+          unzip -q /tmp/seal-public-jar/public.jar $files
+          jar=$(ls "$GITHUB_WORKSPACE"/target/mssql-jdbc-*.jre17.jar)
+          zip -X "$jar" $files
+          unzip -l "$jar" | grep 'SQLServerResource'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mssql-jdbc-jre17
+          path: target/mssql-jdbc-*.jre17.jar
+          if-no-files-found: error
+
+      - name: Stop SQL Server
+        if: always()
+        run: docker rm -f mssql >/dev/null 2>&1 || echo "mssql container already gone"
+
+      - name: Test summary (surefire reports)
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, collections
+          import xml.etree.ElementTree as ET
+          known = {
+              "testUnicodeCharToNchar": "upstream Assume(isWindows): test only runs on Windows",
+              "testBasicConnectionAAD": "upstream Assume(azureServer configured): Authentication=ActiveDirectoryPassword needs a Microsoft-hosted Azure SQL Database plus an Entra ID (Azure AD) tenant account; that is a cloud-only service that cannot be installed in CI (on-prem SQL Server 2019 has no Azure AD login), and the test only exercises resiliency reconnect, not the patched TLS/certificate code",
+          }
+          tot = collections.Counter()
+          failed, skipped = [], collections.defaultdict(list)
+          for f in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              for tc in r.iter("testcase"):
+                  name = tc.get("classname", "") + "." + tc.get("name", "")
+                  tot["run"] += 1
+                  if tc.find("failure") is not None or tc.find("error") is not None:
+                      tot["failed"] += 1; failed.append(name)
+                  elif tc.find("skipped") is not None:
+                      tot["skipped"] += 1
+                      msg = (tc.find("skipped").get("message") or "").strip()
+                      reason = known.get(tc.get("name", "").split("(")[0]) or msg or "no reason given"
+                      if reason.startswith("got:") or "Assumption" in reason:
+                          reason = known.get(tc.get("name", "").split("(")[0], "JUnit assumption not met: " + reason)
+                      skipped[reason].append(name)
+                  else:
+                      tot["passed"] += 1
+          print("=" * 70)
+          print("FAILED TESTS:", ", ".join(failed) if failed else "none")
+          print("SKIPPED TESTS BY REASON:")
+          for reason, names in skipped.items():
+              print("  - %s: %s" % (reason, ", ".join(names)))
+          print("TESTS RUN: %d  PASSED: %d  FAILED: %d  SKIPPED: %d" % (tot["run"], tot["passed"], tot["failed"], tot["skipped"]))
+          print("=" * 70)
+          EOF
